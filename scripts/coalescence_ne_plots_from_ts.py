@@ -693,8 +693,11 @@ def main():
     median_pdf = safe_nanmedian(pdf_density[keep_post], axis=0)
     median_rates = safe_nanmedian(rate_vals[keep_post], axis=0)
 
-    reps_kwargs = {"color": "gray", "alpha": 0.15}
-    median_kwargs = {"color": "black", "linewidth": 1.5}
+    # baseline=None: draw only the steps. The default (baseline=0) closes each
+    # curve with vertical lines down to y=0 at the outer edges, which on a log
+    # y-axis run to the bottom of the plot.
+    reps_kwargs = {"color": "gray", "alpha": 0.15, "baseline": None}
+    median_kwargs = {"color": "black", "linewidth": 1.5, "baseline": None}
 
     fig, ax = plt.subplots(1, 1, figsize=(5, 4), constrained_layout=True)
     plot_postburn_replicates(

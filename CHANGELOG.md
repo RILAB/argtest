@@ -27,6 +27,11 @@ the annotated git tags (`git tag -l`). Dates are the tag dates.
 
 ### Fixed
 
+- The coalescence PDF, rate and Ne step plots no longer draw vertical lines
+  from the first and last bin edges down to y = 0 (`ax.stairs` default
+  `baseline=0`); on a log y-axis these ran to the bottom of the plot, and also
+  appeared on replicate lines wherever a bin was missing. Steps are now drawn
+  with `baseline=None`.
 - The diversity, segregating-sites and Tajima's D skyline plots now draw
   marker-free, semi-transparent mean lines, making overlapping observed and
   simulated trajectories easier to compare (#20).
