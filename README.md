@@ -171,6 +171,7 @@ By default, Snakemake writes outputs beneath `out_dir` with subdirectories for e
   step3_mutload/
   step4_masks/
   step4_trimmed_regions/
+  step5a_individual_beds/  # trim_bed_dir split into one <chrom>.bed, if trim_bed_dir is set
   step5_trimmed_samples/
   step5b_min_samples/    # low-sample intervals dropped, if min_samples is set
   combined/

@@ -12,7 +12,8 @@ Pipeline scripts (called by the Snakefile). Run any with `--help` for arguments,
 - [`mutload_masks.py`](../scripts/mutload_masks.py) — outlier and mutation-masked BED files for one tree sequence (pipeline step 3).
 - [`combine_remove_masks.py`](../scripts/combine_remove_masks.py) — merge the step 1–3 BED masks into a single combined BED per chromosome.
 - [`trim_regions_single.py`](../scripts/trim_regions_single.py) — the pipeline step-4 command; apply a BED mask to one tree sequence while preserving the original coordinate system and embedding the resolved mutation map.
-- [`trim_samples.py`](../scripts/trim_samples.py) — remove individuals genome-wide (`--individuals`) or over BED intervals (`--remove`). See [Sample ID matching](#sample-id-matching-trim_samplespy) for the exact sample-ID matching rules.
+- [`split_individual_beds.py`](../scripts/split_individual_beds.py) — pipeline step 5a (`trim_bed_dir`): read a directory of individual-specific BEDs once and write one `<chrom>.bed` per pipeline chromosome, with sample IDs explicit in column 4. See [Individual-specific BED directory](#individual-specific-bed-directory-trim_bed_dir).
+- [`trim_samples.py`](../scripts/trim_samples.py) — remove individuals genome-wide (`--individuals`) or over BED intervals (`--remove`, repeatable; chrom column ignored, so pass per-chromosome BEDs); everything given is unioned per sample. See [Sample ID matching](#sample-id-matching-trim_samplespy) for the exact sample-ID matching rules.
 - [`filter_min_samples.py`](../scripts/filter_min_samples.py) — drop intervals whose local trees retain fewer than `--min-samples` non-isolated sample nodes, via `delete_intervals` (coordinates preserved); updates `kept_intervals` metadata and writes a diagnostic BED. Optional pipeline step 5b, driven by `min_samples`.
 - [`validation_plots_from_ts.py`](../scripts/validation_plots_from_ts.py) — SINGER-style QC plots (mutational load, diversity, Tajima's D, folded/unfolded SFS) across TS replicates; optional observed-vs-simulated overlays. Also dumps the plotted values to `windows.tsv` / `samples.tsv` / `sfs.tsv`, one table per plot axis, with a `dataset` column so a `--compare` run keeps both series in the same file.
 - [`genomewide_expected_vs_observed.py`](../scripts/genomewide_expected_vs_observed.py) — pool the per-chromosome `windows.tsv` files into one expected-vs-observed scatter per statistic (π and Tajima's D), coloured by each window's length-weighted mean recombination rate. Pass `--all-chroms` to have each figure state how much of the genome it actually covers; it prints a warning and titles the plot `PARTIAL GENOME` when chromosomes are missing. Windows the map does not cover are drawn grey rather than as zero-rate; when the positive rates span more than a decade the colour axis is log-scaled and zero-rate windows are clipped to the smallest positive rate (stated on the colourbar).
@@ -35,7 +36,7 @@ argument list, defaults, and examples.
 ## Inputs, formats, defaults & logs
 
 - **Tree-sequence files:** scripts accept `.ts`, `.trees`, and `.tsz` files. Loading/writing `.tsz` requires `tszip` to be installed; scripts will raise a clear error if `tszip` is missing when a `.tsz` is used.
-- **BED files:** expected as whitespace-separated lines `chrom  start  end  [name]`. `start` and `end` are numeric (half-open intervals `[start, end)`). If a fourth column `name` is present it may list one or more comma-separated sample IDs; if omitted the BED filename stem is used as the sample name. Lines starting with `#` and blank lines are ignored.
+- **BED files:** expected as whitespace-separated lines `chrom  start  end  [name]`. `start` and `end` are numeric (half-open intervals `[start, end)`). If a fourth column `name` is present it may list one or more comma-separated sample IDs; if omitted the BED filename stem is used as the sample name. Blank lines and lines starting with `#`, `track` or `browser` are ignored. `trim_samples.py --remove` ignores column 1 (`chrom`): every row applies to the tree sequence being trimmed, which is why the pipeline only ever passes it per-chromosome BEDs (the step-3 outlier BED and the step-5a split of `trim_bed_dir`).
 - **HapMap recombination maps:** when required (e.g. `hapmap_low_rec_mask.py`), the script expects the HapMap format used by [`msprime.RateMap.read_hapmap`](https://tskit.dev/msprime/docs/stable/api.html#msprime.RateMap.read_hapmap).
 - **Glob `--pattern`:** arguments named `--pattern` accept shell-style glob patterns (for example "*.tsz") and are matched against filenames in the supplied directory.
 - **Defaults & output locations:** many scripts write to a `results/` directory or to an output directory under the input tree-directory when `--out`/`--out-dir` are not provided. Examples:
@@ -49,9 +50,17 @@ argument list, defaults, and examples.
 `scripts/argtest_common.py` contains shared tree-sequence helpers used by multiple scripts:
 - TS I/O (`load_ts`, `dump_ts`)
 - mutational load / stat helpers
-- trimming and masking helpers
+- trimming and masking helpers, including the remove-BED readers: `iter_remove_bed_rows` (yields `(chrom, start, end, names)` per interval), `spans_to_remove_intervals` (per-sample sorted start/end lists) and `load_remove_intervals` (chrom-agnostic loader used by `--remove`)
 
 Use this module for internal script imports rather than duplicating the helpers.
+
+`split_individual_beds.py` provides `bed_dir_files` (the visible `*.bed` files of a directory, sorted; the Snakefile's `trim_bed_dir` discovery uses the same rule) and `split_beds` (routes each file's rows to per-chromosome outputs via `hapmap_low_rec_mask._resolve_chrom`, one input file in memory at a time).
+
+## Individual-specific BED directory (`trim_bed_dir`)
+
+`split_individual_beds.py --bed-dir DIR --chroms C1 C2 ... --out-dir OUT` reads every visible `*.bed` file in `DIR` once (hidden files such as macOS `._x.bed` are skipped) and writes `OUT/<chrom>.bed` for every listed chromosome, empty when no rows fall on it. A row goes to the pipeline chromosome its column 1 resolves to, using the same aliases as `hapmap_low_rec_mask.py`: an exact match wins, a dotted base-name prefix (`amaranth.1`) is stripped from the pipeline name, and `1`/`chr1`/`chr_1`/`Chr-1` match each other either way. A file holding two spellings of the same chromosome is an error; rows on chromosomes outside the run are dropped with a warning, and the job fails if no row matches any chromosome. The typical layout is one file per individual named after it (`DIR/SAMPLE1.bed` with three columns); a shared file with sample IDs in column 4 works too. Output rows always carry the sample IDs in column 4. The log records the file count and rows written per chromosome.
+
+In the pipeline this is step 5a, a single job over the whole directory. Each (chrom, rep) step-5 job adds `--remove <out_dir>/step5a_individual_beds/<chrom>.bed` next to the step-3 outlier BED, and `trim_samples.py` unions the two per sample, so overlapping intervals for the same individual merge.
 
 ## Sample ID matching (`trim_samples.py`)
 

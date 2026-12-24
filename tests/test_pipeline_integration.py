@@ -255,6 +255,116 @@ def test_snakemake_fails_at_startup_for_reference_chrom_mismatch(tmp_path):
     assert "available reference chromosomes: chr1, chr2" in output
 
 
+def add_trim_bed_dir(dataset, bed_dir: Path) -> None:
+    with open(dataset["config"], "a") as fh:
+        fh.write(f"trim_bed_dir: {str(bed_dir)!r}\n")
+
+
+@pytest.mark.skipif(not SNK_AVAILABLE, reason=SNK_SKIP_REASON)
+def test_snakemake_trim_bed_dir_dry_run(tmp_path):
+    """The BED dir is split once (step 5a); each step-5 job reads its chrom."""
+    dataset = build_dataset(tmp_path)
+    bed_dir = tmp_path / "ind_beds"
+    bed_dir.mkdir()
+    (bed_dir / "A.bed").write_text("1\t100\t200\n2\t300\t400\n")
+    add_trim_bed_dir(dataset, bed_dir)
+
+    result = run_snakemake(REPO_ROOT, dataset["config"], "-n", "-p")
+
+    split_dir = dataset["out_dir"] / "step5a_individual_beds"
+    assert result.stdout.count("rule step5a_split_individual_beds:") == 1
+    assert '--chroms "chr1" "chr2"' in result.stdout
+    assert f'--remove "{split_dir / "chr1.bed"}"' in result.stdout
+    assert f'--remove "{split_dir / "chr2.bed"}"' in result.stdout
+
+
+def _run_to_step5(dataset, *extra):
+    targets = [
+        str(dataset["out_dir"] / "step5_trimmed_samples" / chrom / "1.trees")
+        for chrom in ("chr1", "chr2")
+    ]
+    return run_snakemake(REPO_ROOT, dataset["config"], "--cores", "1", *extra, *targets)
+
+
+@pytest.mark.skipif(not SNK_AVAILABLE, reason=SNK_SKIP_REASON)
+def test_snakemake_trim_bed_dir_fails_on_chrom_mismatch(tmp_path):
+    dataset = build_dataset(tmp_path)
+    bed_dir = tmp_path / "ind_beds"
+    bed_dir.mkdir()
+    (bed_dir / "A.bed").write_text("LG01\t100\t200\n")
+    add_trim_bed_dir(dataset, bed_dir)
+
+    with pytest.raises(subprocess.CalledProcessError) as exc_info:
+        _run_to_step5(dataset)
+
+    output = exc_info.value.stdout + exc_info.value.stderr
+    assert "step5a_split_individual_beds" in output
+    assert "no BED chromosome matches a pipeline chromosome" in output
+    assert not (dataset["out_dir"] / "step5_trimmed_samples" / "chr1" / "1.trees").exists()
+
+
+@pytest.mark.skipif(not SNK_AVAILABLE, reason=SNK_SKIP_REASON)
+def test_snakemake_trim_bed_dir_reruns_when_bed_files_added_or_removed(tmp_path):
+    """Regression: adding or removing a BED file between runs must re-run the
+    split and the affected step-5 jobs, and the output must follow the files."""
+    dataset = build_dataset(tmp_path)
+    bed_dir = tmp_path / "ind_beds"
+    bed_dir.mkdir()
+    # B has a private site at 3200 on every (chrom, rep) of the fixture.
+    (bed_dir / "A.bed").write_text("chr2\t100\t200\n")
+    add_trim_bed_dir(dataset, bed_dir)
+    step5 = dataset["out_dir"] / "step5_trimmed_samples"
+    split_chr1 = dataset["out_dir"] / "step5a_individual_beds" / "chr1.bed"
+
+    _run_to_step5(dataset)
+    assert 3200 in load_ts(step5 / "chr1" / "1.trees").sites_position
+    assert split_chr1.read_text() == ""
+
+    # Add a file: the split and step 5 must re-run and prune B on chr1.
+    (bed_dir / "B.bed").write_text("chr1\t3000\t3500\n")
+    dry = run_snakemake(REPO_ROOT, dataset["config"], "-n",
+                        *[str(step5 / c / "1.trees") for c in ("chr1", "chr2")])
+    assert "step5a_split_individual_beds" in dry.stdout
+    assert "step5_trim_samples_single" in dry.stdout
+    _run_to_step5(dataset)
+    assert split_chr1.read_text() == "chr1\t3000\t3500\tB\n"
+    assert 3200 not in load_ts(step5 / "chr1" / "1.trees").sites_position
+    assert 3200 in load_ts(step5 / "chr2" / "1.trees").sites_position
+
+    # Remove it again: B's site comes back.
+    (bed_dir / "B.bed").unlink()
+    _run_to_step5(dataset)
+    assert split_chr1.read_text() == ""
+    assert 3200 in load_ts(step5 / "chr1" / "1.trees").sites_position
+
+
+@pytest.mark.skipif(not SNK_AVAILABLE, reason=SNK_SKIP_REASON)
+def test_snakemake_rejects_removed_trim_remove_bed(tmp_path):
+    """The removed key must fail loudly, not silently drop the user's trimming."""
+    dataset = build_dataset(tmp_path)
+    bed = tmp_path / "extra.bed"
+    bed.write_text("chr1\t100\t200\tA\n")
+    with open(dataset["config"], "a") as fh:
+        fh.write(f"trim_remove_bed: {str(bed)!r}\n")
+
+    with pytest.raises(subprocess.CalledProcessError) as exc_info:
+        run_snakemake(REPO_ROOT, dataset["config"], "-n")
+
+    output = exc_info.value.stdout + exc_info.value.stderr
+    assert "trim_remove_bed has been removed" in output
+    assert "trim_bed_dir" in output
+
+
+@pytest.mark.skipif(not SNK_AVAILABLE, reason=SNK_SKIP_REASON)
+def test_snakemake_ignores_empty_trim_remove_bed(tmp_path):
+    dataset = build_dataset(tmp_path)
+    with open(dataset["config"], "a") as fh:
+        fh.write("trim_remove_bed: []\n")
+
+    result = run_snakemake(REPO_ROOT, dataset["config"], "-n")
+    assert "step5_trim_samples_single" in result.stdout
+
+
 @pytest.mark.skipif(not SNK_AVAILABLE, reason=SNK_SKIP_REASON)
 def test_snakemake_ratemap_only_validation_sim_branch_dry_run(tmp_path):
     dataset = build_dataset(tmp_path)
@@ -297,9 +407,14 @@ def test_shipped_config_resource_keys_are_all_known_rules(tmp_path):
 @pytest.mark.skipif(not SNK_AVAILABLE, reason=SNK_SKIP_REASON)
 def test_snakemake_real_run(tmp_path):
     dataset = build_dataset(tmp_path)
+    bed_dir = tmp_path / "ind_beds"
+    bed_dir.mkdir()
+    # Individual-specific BED: B over [3000, 3500) on chr1 only.
+    (bed_dir / "B.bed").write_text("chr1\t3000\t3500\n")
     with open(dataset["config"], "a") as fh:
         # An omitted vcf_reps resolves to every post-burn-in replicate.
         fh.write("emit_vcf: true\n")
+        fh.write(f"trim_bed_dir: {str(bed_dir)!r}\n")
     result = run_snakemake(REPO_ROOT, dataset["config"], "--cores", "1", "--rerun-incomplete")
 
     combined_dir = dataset["out_dir"] / "combined"
@@ -311,6 +426,16 @@ def test_snakemake_real_run(tmp_path):
     assert (dataset["out_dir"] / "step4_masks" / "chr1" / "1.remove_regions.bed").exists()
     assert (dataset["out_dir"] / "step5_trimmed_samples" / "chr1" / "1.trees").exists()
 
+    # The BED dir is applied per chromosome: B is pruned over [3000, 3500) on
+    # chr1 (so its private site at 3200 is gone) but untouched on chr2.
+    step5_chr1 = load_ts(dataset["out_dir"] / "step5_trimmed_samples" / "chr1" / "1.trees")
+    step5_chr2 = load_ts(dataset["out_dir"] / "step5_trimmed_samples" / "chr2" / "1.trees")
+    assert 3200 not in step5_chr1.sites_position
+    assert 3200 in step5_chr2.sites_position
+    assert (dataset["out_dir"] / "step5a_individual_beds" / "chr1.bed").read_text() == (
+        "chr1\t3000\t3500\tB\n"
+    )
+
     merged_ts = load_ts(combined[0])
     assert 0 < merged_ts.sequence_length <= 8000  # 2 chromosomes × 4000 bp each
 
@@ -318,7 +443,10 @@ def test_snakemake_real_run(tmp_path):
     run_config = json.loads((dataset["out_dir"] / "run_config.json").read_text())
     assert "mutload_fraction" in run_config["step3"]
     assert run_config["outputs"]["vcf_reps"] == ["1", "2"]
+    assert run_config["step5"]["trim_bed_dir"] == str(bed_dir.resolve())
+    assert run_config["step5"]["trim_bed_dir_files"] == [str((bed_dir / "B.bed").resolve())]
     summary = (dataset["out_dir"] / "pipeline_summary.html").read_text()
     assert "mutload_fraction:" in summary
     assert "Inputs and fallbacks" in summary
+    assert "Individual trim BED dir" in summary
     assert merged_ts.num_sites > 0

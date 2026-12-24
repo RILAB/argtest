@@ -102,15 +102,22 @@ name_substring_to_remove: ""
 
 # Step 5: extra user-supplied sample trimming, applied IN ADDITION to the step-3
 # mutload outliers (e.g. introgressed individuals from TRACE, or any hand-curated
-# list). Both keys apply identically to every (chrom, rep) and use the same
-# sample-ID matching as step 3 (including name_substring_to_remove). Leave
-# unset/empty to trim only the mutload outliers.
+# list). Both keys use the same sample-ID matching as step 3 (including
+# name_substring_to_remove). Leave unset/empty to trim only the mutload outliers.
 #   trim_individuals — IDs removed genome-wide. String "id1,id2" or YAML list.
-#   trim_remove_bed  — BED file(s) of per-individual intervals; column 4 holds
-#                      comma-separated sample IDs (or the filename stem if absent).
-#                      Single path or a YAML list of paths.
+#   trim_bed_dir     — directory of individual-specific BEDs (*.bed), e.g. from
+#                      independent data on problem regions in particular
+#                      samples. Chromosome-aware: step 5a reads each file once
+#                      and splits the rows into one BED per chromosome by
+#                      column 1 (same aliases as the HapMap/FAI), so each step-5
+#                      job reads only its own chromosome. Column 4 holds
+#                      comma-separated sample IDs; if absent the filename stem
+#                      is the sample ID (e.g. <dir>/SAMPLE1.bed). Merged per
+#                      sample with the step-3 mutload outliers.
+#                      (trim_remove_bed, which applied every row to every
+#                      chromosome, has been removed; setting it is an error.)
 # trim_individuals: ""
-# trim_remove_bed: []
+# trim_bed_dir: ""
 
 # Step 5b: minimum-sample interval filter. Intervals whose local trees carry
 # fewer than this many samples are dropped before the merge. Must be an integer

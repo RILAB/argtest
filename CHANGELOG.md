@@ -14,7 +14,50 @@ the annotated git tags (`git tag -l`). Dates are the tag dates.
   posterior median of the per-replicate Ne values, matching the plots and the
   estimates TSV.
 
+- `trim_bed_dir` config option: a directory of individual-specific BED files
+  (independent evidence of problem regions in particular samples) whose
+  intervals are unioned per sample with the step-3 mutload outliers in step 5.
+  - Discovery: every visible `*.bed` in the directory, sorted; hidden files
+    (e.g. macOS `._x.bed`) are skipped. At startup the Snakefile only lists the
+    directory (it must exist and hold at least one `*.bed`); file contents are
+    never read at parse time, which matters because cluster profiles re-parse
+    the Snakefile in every job.
+  - New **step 5a** (`step5a_split_individual_beds`, one job,
+    `scripts/split_individual_beds.py`): reads each BED once and writes
+    `<out_dir>/step5a_individual_beds/<chrom>.bed` per pipeline chromosome, with
+    sample IDs explicit in column 4. Each (chrom, rep) step-5 job then passes
+    only its chromosome's file to `trim_samples.py --remove`, so the cost does
+    not scale with chromosomes × replicates × files. Memory is bounded by the
+    largest single input file. Configurable under `resources:` like other rules.
+  - Chromosome-aware: column 1 is matched to pipeline chromosomes with the same
+    aliases as the HapMap/FAI check (dotted base-name prefix; `chr`/`chr_`/`chr-`
+    either way). A file holding two spellings of one chromosome is an error;
+    rows on chromosomes outside the run are dropped with a warning; step 5a
+    fails if no row matches any pipeline chromosome.
+  - Sample IDs: comma-separated in column 4, or the filename stem when column 4
+    is absent (`SAMPLE1.bed`), matched like the outlier BED (including
+    `name_substring_to_remove`). Overlapping intervals for the same individual
+    from the outlier BED and the directory are unioned.
+  - Reruns: the BED files are step-5a inputs, so adding, editing or removing
+    one re-runs step 5a and then step 5.
+  - Reporting: `run_config.json` records `step5.trim_bed_dir` and
+    `step5.trim_bed_dir_files`; the summary's *Inputs and fallbacks* table has
+    an "Individual trim BED dir" row (flagged if files have since vanished);
+    step 5a logs rows written per chromosome.
+- `argtest_common.iter_remove_bed_rows` (yields `(chrom, start, end, names)`)
+  and `argtest_common.spans_to_remove_intervals`; `load_remove_intervals` is now
+  built on them, with unchanged output. `split_individual_beds.bed_dir_files`
+  and `split_individual_beds.split_beds` implement step 5a.
+- Regression tests: overlapping outlier and individual-BED intervals on the
+  same individual are unioned; adding or removing a BED file between Snakemake
+  runs re-runs steps 5a/5 and the trimmed output follows the files.
+
 ### Changed
+
+- Remove-BED parsing (`trim_samples.py --remove`, step 5a) now also skips
+  `track` and `browser` header lines instead of failing on them.
+- `trim_samples.py` now checks for `--individuals`/`--remove` before loading
+  the tree sequence, so a call with neither fails immediately.
 
 - `coalescence_ne_plots_from_ts.py` summarizes post-burn-in replicates by the
   per-window **posterior median** instead of the mean, in the plots (black
@@ -24,6 +67,18 @@ the annotated git tags (`git tag -l`). Dates are the tag dates.
   (Jensen's inequality). The median is invariant to that transform (for an odd
   replicate count) and robust to replicates with near-zero rates. Note that
   per-window median coalescence masses need not sum to 1.
+
+### Removed
+
+- **`trim_remove_bed` config option.** It applied every row of the listed BED
+  files to every chromosome at the same coordinates, ignoring column 1, so a
+  multi-chromosome BED pruned samples in the wrong places. Superseded by
+  `trim_bed_dir`. A config that still sets it to a non-empty value now fails at
+  startup with instructions; move the file(s) into one directory and set
+  `trim_bed_dir` to it. An empty value (`[]`/`""`) is accepted and ignored.
+  The "Extra trim BEDs" summary row and the `step5.trim_remove_bed` run-config
+  key are gone. `trim_samples.py --remove` is unchanged (still chrom-agnostic;
+  it carries the per-chromosome step-3 outlier BED).
 
 ### Fixed
 

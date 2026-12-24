@@ -9,6 +9,7 @@ import tskit
 
 import argtest_common as mc
 import mutload_summary as ms
+import split_individual_beds as sib
 import trim_samples as tsamp
 
 
@@ -503,3 +504,119 @@ def test_remove_bed_parsing(tmp_path):
     assert remove["A"]["starts"] == [1.0]
     assert remove["B"]["starts"] == [1.0]
     assert remove["C"]["starts"] == [5.0]
+
+
+def test_remove_bed_parsing_skips_track_and_browser_lines(tmp_path):
+    bed = tmp_path / "x.bed"
+    bed.write_text('track name="x"\nbrowser position chr1:1-10\nchr1\t1\t3\tA\n')
+    assert mc.load_remove_intervals([bed]) == {"A": {"starts": [1.0], "ends": [3.0]}}
+
+
+
+def test_bed_dir_files_lists_visible_bed_files_only(tmp_path):
+    for name in ["B.bed", "A.bed", "._A.bed", "notes.txt", "C.bed.gz"]:
+        (tmp_path / name).write_text("chr1\t0\t1\n")
+    (tmp_path / "sub.bed").mkdir()
+    assert [p.name for p in sib.bed_dir_files(tmp_path)] == ["A.bed", "B.bed"]
+
+
+def test_split_beds_routes_rows_to_their_chromosome(tmp_path):
+    beds = tmp_path / "beds"
+    beds.mkdir()
+    # Filename stem is the sample ID when column 4 is absent.
+    (beds / "A.bed").write_text("chr1\t0\t2\nchr2\t4\t6\nchr1\t8\t9\n")
+    # Column 4 names override the stem; bare-numeric names alias chr1/chr2;
+    # large integer coordinates must survive without float formatting.
+    (beds / "shared.bed").write_text("1\t3\t4\tB,C\n2\t0\t123456789\tB\n")
+    # Only on a chromosome outside the run.
+    (beds / "D.bed").write_text("scaf9\t0\t10\n")
+    out = tmp_path / "out"
+
+    rows, unmatched = sib.split_beds(
+        sib.bed_dir_files(beds), ["amaranth.chr1", "chr2", "chr3"], out
+    )
+
+    assert rows == {"amaranth.chr1": 3, "chr2": 2, "chr3": 0}
+    assert unmatched == ["scaf9"]
+    assert (out / "chr3.bed").read_text() == ""
+    assert (out / "chr2.bed").read_text() == "chr2\t4\t6\tA\nchr2\t0\t123456789\tB\n"
+    # The per-chrom file is a valid --remove BED with explicit sample IDs.
+    assert mc.load_remove_intervals([out / "amaranth.chr1.bed"]) == {
+        "A": {"starts": [0.0, 8.0], "ends": [2.0, 9.0]},
+        "B": {"starts": [3.0], "ends": [4.0]},
+        "C": {"starts": [3.0], "ends": [4.0]},
+    }
+
+
+def test_split_beds_truncates_stale_output(tmp_path):
+    beds = tmp_path / "beds"
+    beds.mkdir()
+    (beds / "A.bed").write_text("chr1\t0\t2\n")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "chr1.bed").write_text("chr1\t5\t6\tSTALE\n")
+    sib.split_beds(sib.bed_dir_files(beds), ["chr1"], out)
+    assert (out / "chr1.bed").read_text() == "chr1\t0\t2\tA\n"
+
+
+def test_split_beds_rejects_ambiguous_chrom_names(tmp_path):
+    bed = tmp_path / "A.bed"
+    bed.write_text("1\t0\t2\nchr_1\t4\t6\n")
+    with pytest.raises(ValueError, match="more than one entry"):
+        sib.split_beds([bed], ["chr1"], tmp_path / "out")
+
+
+def test_split_individual_beds_cli_fails_when_no_chrom_matches(tmp_path):
+    beds = tmp_path / "beds"
+    beds.mkdir()
+    (beds / "A.bed").write_text("LG01\t0\t2\n")
+    res = subprocess.run(
+        [sys.executable, sib.__file__, "--bed-dir", str(beds),
+         "--chroms", "chr1", "chr2", "--out-dir", str(tmp_path / "out")],
+        capture_output=True, text=True,
+    )
+    assert res.returncode != 0
+    assert "no BED chromosome matches a pipeline chromosome" in res.stderr
+    assert "BED chromosomes: LG01" in res.stderr
+
+
+def test_trim_samples_unions_overlapping_intervals_from_both_sources(tmp_path):
+    """Regression: a step-3 outlier BED and a trim_bed_dir BED that overlap on
+    the same individual are unioned, not one overriding the other."""
+    ts_path = tmp_path / "in.trees"
+    make_stacked_mutation_ts().dump(str(ts_path))
+    out = tmp_path / "out.trees"
+    # Outliers: A over [0, 4). Individual BED (split form): A over [2, 8),
+    # overlapping the outlier interval, plus C over [6, 8).
+    outliers = tmp_path / "outliers.bed"
+    outliers.write_text("chr1\t0\t4\tA\n")
+    beds = tmp_path / "beds"
+    beds.mkdir()
+    (beds / "A.bed").write_text("chr1\t2\t8\n")
+    (beds / "C.bed").write_text("chr1\t6\t8\n")
+    split = tmp_path / "split"
+    sib.split_beds(sib.bed_dir_files(beds), ["chr1"], split)
+
+    res = subprocess.run(
+        [sys.executable, tsamp.__file__, str(ts_path), "--out", str(out),
+         "--remove", str(outliers), "--remove", str(split / "chr1.bed")],
+        capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stderr
+
+    trimmed = tskit.load(str(out))
+    # A is detached over the union [0, 8) and only there.
+    for x in (0.5, 3, 5, 7.5):
+        assert trimmed.at(x).parent(0) == tskit.NULL, x
+    assert trimmed.at(9).parent(0) != tskit.NULL
+    # C detached over [6, 8) only; B untouched.
+    assert trimmed.at(7).parent(2) == tskit.NULL
+    assert trimmed.at(5).parent(2) != tskit.NULL
+    # B is untouched (over [6, 8) it is the only lineage left, so it has no
+    # parent there; its allele at 7 is checked below).
+    assert all(trimmed.at(x).parent(1) != tskit.NULL for x in (1, 5, 9))
+    # A's private site at 1 (inside the outlier part only) is gone, and the
+    # B/C site at 7 keeps B's derived allele.
+    pos = trimmed.sites_position.tolist()
+    assert 1.0 not in pos
+    assert trimmed.genotype_matrix()[pos.index(7.0), 1] == 1

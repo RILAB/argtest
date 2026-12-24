@@ -588,13 +588,18 @@ def provenance_section(run_cfg, step1_refs, mu_by_step, chrom_len_sources,
             '<span class="muted">first replicate found per chromosome '
             '(burn-in replicates included)</span>')
 
-    # User-supplied trimming BEDs.
-    beds = (run_cfg or {}).get("step5", {}).get("trim_remove_bed") or []
-    if beds:
-        gone = [b for b in beds if not Path(b).exists()]
-        row("Extra trim BEDs", "step 5", _files_list(beds),
-            f'<span class="warn">{len(gone)} no longer on disk</span>' if gone else "ok",
-            bad=bool(gone))
+    # Directory of individual-specific BEDs (chromosome-aware).
+    step5 = (run_cfg or {}).get("step5", {})
+    bed_dir = step5.get("trim_bed_dir")
+    if bed_dir:
+        dir_files = step5.get("trim_bed_dir_files") or []
+        gone = [b for b in dir_files if not Path(b).exists()]
+        status = f"{len(dir_files)} BED file(s); rows used on their own chromosome"
+        if gone:
+            status = f'<span class="warn">{len(gone)} of {len(dir_files)} no longer on disk</span>'
+        row("Individual trim BED dir", "step 5",
+            f"<code>{_esc(bed_dir)}</code><br>{_files_list(dir_files)}",
+            status, bad=bool(gone))
 
     body = "".join(rows)
     section = (
@@ -647,7 +652,7 @@ SETTING_GROUPS = [
 PROVENANCE_KEYS = {
     "inputs": {"root_dir", "tree_subdir", "tree_pattern", "hapmap", "fai", "missing_pairs"},
     "step2": {"first_replicate_per_chrom"},
-    "step5": {"trim_remove_bed"},
+    "step5": {"trim_bed_dir", "trim_bed_dir_files"},
     "validation": {"run_validation_requested"},
 }
 

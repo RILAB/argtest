@@ -66,7 +66,9 @@ def parse_args():
             "contain the sample ID (comma-separated for multiple IDs sharing "
             "the same interval); if column 4 is absent the BED filename stem "
             "is used. Can be repeated or given as a comma-separated list to "
-            "supply multiple BED files."
+            "supply multiple BED files. Column 1 (chrom) is ignored: every "
+            "row applies to this tree sequence, so pass per-chromosome BEDs "
+            "(the pipeline's trim_bed_dir is split per chromosome first)."
         ),
     )
     p.add_argument(
@@ -341,6 +343,9 @@ def main():
     ts = load_ts(ts_path)
     default_out_dir = ts_path.parent / "trimmed"
 
+    if not args.remove and not args.individuals:
+        raise SystemExit("ERROR: provide --individuals and/or --remove")
+
     remove_intervals = {}
     if args.remove:
         remove_paths = parse_remove_list(args.remove)
@@ -354,9 +359,6 @@ def main():
             for name in individuals
         }
         remove_intervals = merge_full_length(remove_intervals, full)
-
-    if not args.remove and not args.individuals:
-        raise SystemExit("ERROR: provide --individuals and/or --remove")
 
     trimmed_ts, summary = trim_samples_single_pass(
         ts,

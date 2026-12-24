@@ -55,6 +55,7 @@ RESOURCE_RULES = {
     "step3_mutload_masks",
     "step4_combine_remove_masks",
     "step4_trim_regions_single",
+    "step5a_split_individual_beds",
     "step5_trim_samples_single",
     "step5b_filter_min_samples",
     "merge_replicates",
@@ -186,10 +187,9 @@ VCF_REPS_REQUESTED = (
 )  # None/empty -> every post-burnin replicate
 
 # Optional user-supplied sample trimming applied in step 5, IN ADDITION to the
-# step-3 mutload outliers. Both apply identically to every (chrom, rep):
+# step-3 mutload outliers:
 #   trim_individuals — IDs removed genome-wide (string or list, joined with ",")
-#   trim_remove_bed  — one or more BED files of per-individual intervals
-#                      (col 4 = comma-separated sample IDs; path or list of paths)
+#   trim_bed_dir     — directory of individual-specific BEDs (see below)
 # Sample-ID matching follows the same rules as the step-3 outlier BED, including
 # name_substring_to_remove. Leave unset to trim only the mutload outliers.
 _TRIM_IND_CFG = config.get("trim_individuals", None)
@@ -198,18 +198,40 @@ if isinstance(_TRIM_IND_CFG, (list, tuple)):
 TRIM_INDIVIDUALS = str(_TRIM_IND_CFG).strip() if _TRIM_IND_CFG is not None else ""
 TRIM_INDIVIDUALS_ARG = f"--individuals {TRIM_INDIVIDUALS}" if TRIM_INDIVIDUALS else ""
 
-_TRIM_BED_CFG = config.get("trim_remove_bed", None)
-if _TRIM_BED_CFG is None:
-    _TRIM_BED_CFG = []
-elif not isinstance(_TRIM_BED_CFG, (list, tuple)):
-    _TRIM_BED_CFG = [_TRIM_BED_CFG]
-TRIM_REMOVE_BEDS = [
-    str(Path(str(p)).expanduser().resolve()) for p in _TRIM_BED_CFG if str(p).strip()
-]
-for _bed in TRIM_REMOVE_BEDS:
-    if not Path(_bed).exists():
-        raise WorkflowError(f"trim_remove_bed file not found: {_bed}")
-TRIM_REMOVE_ARG = " ".join(f'--remove "{b}"' for b in TRIM_REMOVE_BEDS)
+# trim_remove_bed was removed: it applied every BED row to every chromosome,
+# ignoring column 1. Fail loudly rather than silently dropping the trimming.
+_REMOVED_TRIM_BED_CFG = config.get("trim_remove_bed", None)
+if _REMOVED_TRIM_BED_CFG not in (None, "", [], ()):
+    raise WorkflowError(
+        "trim_remove_bed has been removed (it ignored the BED chromosome column "
+        "and applied every interval to every chromosome). Put the BED file(s) in "
+        "one directory and set trim_bed_dir to it instead; rows are then applied "
+        "only to the chromosome named in column 1."
+    )
+
+# Optional directory of individual-specific BED files (independent evidence of
+# problem regions in particular samples), unioned per sample with the step-3
+# mutload outliers in step 5. Rows are chromosome-aware: step 5a reads each file
+# once and splits it into one BED per chromosome (column 1 matched with the
+# step-1 aliases), so each (chrom, rep) step-5 job reads only its chromosome's
+# rows. Column 4 holds sample IDs; if absent, the filename stem is the sample
+# ID (e.g. <dir>/SAMPLE1.bed).
+_TRIM_BED_DIR_CFG = config.get("trim_bed_dir", None)
+TRIM_BED_DIR = None
+TRIM_BED_DIR_FILES = []
+if _TRIM_BED_DIR_CFG is not None and str(_TRIM_BED_DIR_CFG).strip():
+    TRIM_BED_DIR = Path(str(_TRIM_BED_DIR_CFG)).expanduser().resolve()
+    if not TRIM_BED_DIR.is_dir():
+        raise WorkflowError(f"trim_bed_dir is not a directory: {TRIM_BED_DIR}")
+    # Same discovery rule as split_individual_beds.bed_dir_files: *.bed, no
+    # hidden files. Only the directory is listed here: the Snakefile is
+    # re-parsed in every cluster job, so file contents are read in step 5a.
+    TRIM_BED_DIR_FILES = sorted(
+        str(p) for p in TRIM_BED_DIR.glob("*.bed")
+        if p.is_file() and not p.name.startswith(".")
+    )
+    if not TRIM_BED_DIR_FILES:
+        raise WorkflowError(f"trim_bed_dir contains no *.bed files: {TRIM_BED_DIR}")
 
 # Optional minimum-retained-samples filter (step 5b), run BETWEEN step 5 and
 # the merge. When min_samples is set to an integer, intervals whose local trees
@@ -229,6 +251,7 @@ STEP3_DIR = OUT_DIR / "step3_mutload"
 STEP4_MASK_DIR = OUT_DIR / "step4_masks"
 STEP4_TRIM_DIR = OUT_DIR / "step4_trimmed_regions"
 STEP5_DIR = OUT_DIR / "step5_trimmed_samples"
+STEP5A_DIR = OUT_DIR / "step5a_individual_beds"
 STEP5B_DIR = OUT_DIR / "step5b_min_samples"
 # Directory that downstream consumers (merge, step6, export_vcf) read filtered
 # per-(chrom, rep) tree sequences from: the step-5b output when the filter is
@@ -499,7 +522,8 @@ RUN_CONFIG = {
     },
     "step5": {
         "trim_individuals": TRIM_INDIVIDUALS or None,
-        "trim_remove_bed": TRIM_REMOVE_BEDS or None,
+        "trim_bed_dir": str(TRIM_BED_DIR) if TRIM_BED_DIR else None,
+        "trim_bed_dir_files": TRIM_BED_DIR_FILES or None,
         "min_samples": MIN_SAMPLES,
     },
     "validation": {
@@ -707,11 +731,42 @@ rule step4_trim_regions_single:
         """
 
 
+if TRIM_BED_DIR:
+    rule step5a_split_individual_beds:
+        input:
+            TRIM_BED_DIR_FILES,
+        output:
+            [str(STEP5A_DIR / f"{chrom}.bed") for chrom in CHROMS],
+        threads: res_threads("step5a_split_individual_beds")
+        resources:
+            mem_mb=res_mem_mb("step5a_split_individual_beds"),
+            time=res_time("step5a_split_individual_beds"),
+            slurm_partition=res_partition("step5a_split_individual_beds"),
+        log:
+            str(LOG_DIR / "step5a" / "split_individual_beds.log")
+        params:
+            bed_dir=str(TRIM_BED_DIR),
+            chroms=" ".join(f'"{c}"' for c in CHROMS),
+            out_dir=str(STEP5A_DIR),
+        shell:
+            """
+            python scripts/split_individual_beds.py \
+              --bed-dir "{params.bed_dir}" \
+              --chroms {params.chroms} \
+              --out-dir "{params.out_dir}" \
+              --log "{log}"
+            """
+
+
+def step5_individual_bed(wildcards):
+    return [str(STEP5A_DIR / f"{wildcards.chrom}.bed")] if TRIM_BED_DIR else []
+
+
 rule step5_trim_samples_single:
     input:
         ts=str(STEP4_TRIM_DIR / "{chrom}" / "{rep}.{ext}"),
         outlier=str(STEP3_DIR / "{chrom}" / "{rep}.outliers.bed"),
-        extra_beds=TRIM_REMOVE_BEDS,
+        individual_bed=step5_individual_bed,
     output:
         str(STEP5_DIR / "{chrom}" / "{rep}.{ext}")
     threads: res_threads("step5_trim_samples_single")
@@ -726,14 +781,16 @@ rule step5_trim_samples_single:
         str(LOG_DIR / "step5" / "{chrom}" / "{rep}.{ext}.log")
     params:
         name_substring_to_remove=NAME_SUBSTRING_TO_REMOVE,
-        extra_remove=TRIM_REMOVE_ARG,
         individuals_arg=TRIM_INDIVIDUALS_ARG,
+        individual_bed_arg=lambda wildcards: " ".join(
+            f'--remove "{b}"' for b in step5_individual_bed(wildcards)
+        ),
     shell:
         """
         python scripts/trim_samples.py \
           "{input.ts}" \
           --remove "{input.outlier}" \
-          {params.extra_remove} \
+          {params.individual_bed_arg} \
           {params.individuals_arg} \
           --out "{output}" \
           --name-substring-to-remove "{params.name_substring_to_remove}" \

@@ -236,40 +236,56 @@ def simulate_expected_load(ts, windows, sample_names, mutation_rate, seed):
     return expected
 
 
-def load_remove_intervals(paths):
-    # Load BED intervals into per-name start/end arrays.
-    remove = {}
-    for path in paths:
-        p = Path(path)
-        if not p.exists():
-            raise FileNotFoundError(f"Remove BED not found: {p}")
-        with open(p, "r") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.split()
-                if len(parts) < 3:
-                    raise ValueError(f"Invalid BED line in {p}: {line}")
-                start = float(parts[1])
-                end = float(parts[2])
-                if end <= start:
-                    continue
-                if len(parts) >= 4:
-                    raw = parts[3]
-                    names = [n.strip() for n in raw.split(",") if n.strip()]
-                else:
-                    names = [p.stem]
-                for name in names:
-                    remove.setdefault(name, []).append((start, end))
+def iter_remove_bed_rows(path):
+    """Yield ``(chrom, start, end, names)`` for each interval in a remove BED.
 
+    Column 4 holds comma-separated sample IDs; when absent, the BED filename
+    stem is the (single) sample ID. Blank, ``#``, ``track`` and ``browser``
+    lines are skipped, as are empty or inverted intervals.
+    """
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Remove BED not found: {p}")
+    with open(p, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith(("#", "track", "browser")):
+                continue
+            parts = line.split()
+            if len(parts) < 3:
+                raise ValueError(f"Invalid BED line in {p}: {line}")
+            start = float(parts[1])
+            end = float(parts[2])
+            if end <= start:
+                continue
+            if len(parts) >= 4:
+                names = [n.strip() for n in parts[3].split(",") if n.strip()]
+            else:
+                names = [p.stem]
+            yield parts[0], start, end, names
+
+
+def spans_to_remove_intervals(remove):
+    """Turn ``{name: [(start, end), ...]}`` into sorted per-name start/end lists."""
     intervals = {}
     for name, spans in remove.items():
-        spans.sort()
-        starts = [s for s, _ in spans]
-        ends = [e for _, e in spans]
-        intervals[name] = {"starts": starts, "ends": ends}
+        spans = sorted(spans)
+        intervals[name] = {
+            "starts": [s for s, _ in spans],
+            "ends": [e for _, e in spans],
+        }
     return intervals
+
+
+def load_remove_intervals(paths):
+    # Load BED intervals into per-name start/end arrays. Column 1 (chrom) is
+    # ignored: every row applies to whichever tree sequence is being trimmed.
+    remove = {}
+    for path in paths:
+        for _chrom, start, end, names in iter_remove_bed_rows(path):
+            for name in names:
+                remove.setdefault(name, []).append((start, end))
+    return spans_to_remove_intervals(remove)
 
 
 def merge_intervals(intervals):
