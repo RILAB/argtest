@@ -5,6 +5,8 @@ the annotated git tags (`git tag -l`). Dates are the tag dates.
 
 ## [Unreleased]
 
+## [v1.14] — 2026-12-23 — individual-specific BED masks, Demes output, posterior-median Ne
+
 ### Added
 
 - `coalescence_ne_plots_from_ts.py` now writes the inferred piecewise-constant
@@ -790,6 +792,7 @@ correction. Existing configs must at minimum rename `suffix_to_strip`.
 - `TSK_ERR_BAD_MUTATION_PARENT` in `remove_ancestry`.
 - Normalize mutload by tree-covered accessible bp; metadata schema bugs.
 
+[v1.14]: https://github.com/RILAB/argtest/releases/tag/v1.14
 [v1.11]: https://github.com/RILAB/argtest/releases/tag/v1.11
 [v1.10]: https://github.com/RILAB/argtest/releases/tag/v1.10
 [v1.9]: https://github.com/RILAB/argtest/releases/tag/v1.9
